@@ -1,41 +1,20 @@
 import Foundation
 import MLX
 
-/// Total free plus reclaimable system memory in bytes, read from Mach
-/// VM statistics.
-///
-/// Uses `free_count + inactive_count` — inactive pages can be reclaimed
-/// by the kernel before swapping, so they count as available for
-/// practical purposes.
-///
-/// Returns zero if the Mach host-statistics call fails (extremely rare
-/// on a running system).
-public func freeSystemMemoryBytes() -> Int {
-    let host = mach_host_self()
-    var size = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
-    var vmInfo = vm_statistics64_data_t()
-    let kr = withUnsafeMutablePointer(to: &vmInfo) { ptr in
-        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { intPtr in
-            host_statistics64(host, HOST_VM_INFO64, intPtr, &size)
-        }
-    }
-    guard kr == KERN_SUCCESS else { return 0 }
-    let pageSize = Int(sysconf(_SC_PAGESIZE))
-    return (Int(vmInfo.free_count) + Int(vmInfo.inactive_count)) * pageSize
-}
+// MARK: - Memory Snapshot
 
 /// A point-in-time snapshot of MLX GPU memory usage.
 ///
 /// All values are in bytes. Obtain a snapshot via
 /// ``MLXMemoryHarness/currentSnapshot()`` or construct one directly
-/// from ``MLX/Memory/Snapshot``.
+/// from ``MLX/GPU/Snapshot``.
 public struct MLXMemorySnapshot: Equatable, Sendable {
     /// Bytes currently allocated to active MLX arrays and buffers.
     public let activeMemory: Int
     /// Bytes held in MLX's internal cache (reclaimable).
     public let cacheMemory: Int
     /// Highest `activeMemory` value since the last
-    /// ``MLXMemoryHarness/configure(physicalRAMBytes:)`` call.
+    /// ``MLXMemoryHarness/configure(physicalRAMBytes:overrides:)`` call.
     public let peakMemory: Int
 
     /// Create a snapshot from raw values.
@@ -45,27 +24,54 @@ public struct MLXMemorySnapshot: Equatable, Sendable {
         self.peakMemory = peakMemory
     }
 
-    /// Create a snapshot from an ``MLX/Memory/Snapshot``.
-    public init(from gpuSnapshot: MLX.Memory.Snapshot) {
+    /// Create a snapshot from an ``MLX/GPU/Snapshot``.
+    public init(from gpuSnapshot: MLX.GPU.Snapshot) {
         self.activeMemory = gpuSnapshot.activeMemory
         self.cacheMemory = gpuSnapshot.cacheMemory
         self.peakMemory = gpuSnapshot.peakMemory
     }
 }
 
-/// The memory budget applied to MLX via `MLX.Memory.memoryLimit` and
-/// `MLX.Memory.cacheLimit`.
+// MARK: - Memory Budget
+
+/// The memory budget applied to MLX via `MLX.GPU.set(memoryLimit:)`
+/// and `MLX.GPU.set(cacheLimit:)`.
 ///
 /// Use ``conservativeDefaults(physicalRAMBytes:)`` to produce a budget
 /// tuned for the current device's total RAM.
 public struct MemoryBudget: Equatable, Sendable {
-    /// The `MLX.Memory.memoryLimit` in bytes.
+    /// The MLX GPU memory limit in bytes.
     public let memoryLimitBytes: Int
-    /// Estimated maximum wired-memory ceiling in bytes (informational;
-    /// MLX does not have a direct wired-limit setter).
+    /// Estimated maximum wired-memory ceiling in bytes (informational).
     public let wiredLimitBytes: Int
-    /// The `MLX.Memory.cacheLimit` in bytes.
+    /// The MLX GPU cache limit in bytes.
     public let cacheLimitBytes: Int
+
+    /// Optional overrides for the conservative defaults. Set a
+    /// property to a non-`nil` value to override that specific budget
+    /// component.
+    public struct Overrides: Equatable, Sendable {
+        /// Override the memory-limit fraction (e.g. `0.75` for 75 %).
+        public var memoryLimitFraction: Double?
+        /// Override the wired-limit fraction (e.g. `0.50` for 50 %).
+        public var wiredLimitFraction: Double?
+        /// Override the cache limit in bytes.
+        public var cacheLimitBytes: Int?
+
+        /// - Parameters:
+        ///   - memoryLimitFraction: Override the memory-limit fraction.
+        ///   - wiredLimitFraction: Override the wired-limit fraction.
+        ///   - cacheLimitBytes: Override the cache limit in bytes.
+        public init(
+            memoryLimitFraction: Double? = nil,
+            wiredLimitFraction: Double? = nil,
+            cacheLimitBytes: Int? = nil
+        ) {
+            self.memoryLimitFraction = memoryLimitFraction
+            self.wiredLimitFraction = wiredLimitFraction
+            self.cacheLimitBytes = cacheLimitBytes
+        }
+    }
 
     /// Conservative defaults suitable for running alongside a UI process.
     ///
@@ -73,9 +79,6 @@ public struct MemoryBudget: Equatable, Sendable {
     /// - iOS:   65 % of physical RAM for `memoryLimit`, 40 % for `wiredLimit`.
     ///
     /// Cache limit is always 256 MB.
-    ///
-    /// - Parameter physicalRAMBytes: Total device RAM from
-    ///   `ProcessInfo.processInfo.physicalMemory` or ``DeviceRAM/physical``.
     public static func conservativeDefaults(physicalRAMBytes: Int) -> MemoryBudget {
         #if os(iOS)
         let memoryShare = 0.65
@@ -90,7 +93,40 @@ public struct MemoryBudget: Equatable, Sendable {
             cacheLimitBytes: 256 * 1024 * 1024
         )
     }
+
+    /// Resolve a budget from physical RAM with optional per-component
+    /// overrides.
+    public static func resolve(
+        physicalRAMBytes: Int,
+        overrides: Overrides
+    ) -> MemoryBudget {
+        var budget = conservativeDefaults(physicalRAMBytes: physicalRAMBytes)
+        if let f = overrides.memoryLimitFraction {
+            budget = MemoryBudget(
+                memoryLimitBytes: Int(Double(physicalRAMBytes) * f),
+                wiredLimitBytes: budget.wiredLimitBytes,
+                cacheLimitBytes: budget.cacheLimitBytes
+            )
+        }
+        if let f = overrides.wiredLimitFraction {
+            budget = MemoryBudget(
+                memoryLimitBytes: budget.memoryLimitBytes,
+                wiredLimitBytes: Int(Double(physicalRAMBytes) * f),
+                cacheLimitBytes: budget.cacheLimitBytes
+            )
+        }
+        if let c = overrides.cacheLimitBytes {
+            budget = MemoryBudget(
+                memoryLimitBytes: budget.memoryLimitBytes,
+                wiredLimitBytes: budget.wiredLimitBytes,
+                cacheLimitBytes: c
+            )
+        }
+        return budget
+    }
 }
+
+// MARK: - Load Decision
 
 /// The result of a ``MLXMemoryHarness/canAccept(estimatedAdditionalBytes:)``
 /// admission check.
@@ -114,33 +150,26 @@ public enum MLXLoadDecision: Equatable, Sendable {
 /// via ``userMessage``.
 public enum MLXLoadRejection: Equatable, Sendable {
     /// The projected active memory would exceed the configured budget.
-    /// - Parameters:
-    ///   - requestedBytes: The model's estimated resident size.
-    ///   - budgetBytes: The current `MLX.Memory.memoryLimit`.
-    ///   - currentBytes: MLX's current `activeMemory`.
     case wouldExceedMemoryLimit(requestedBytes: Int, budgetBytes: Int, currentBytes: Int)
-    /// ``MLXMemoryHarness/configure(physicalRAMBytes:)`` has not been called.
+    /// ``MLXMemoryHarness/configure(physicalRAMBytes:overrides:)`` has
+    /// not been called.
     case notConfigured
     /// The system sent a critical memory-pressure notification;
     /// new loads are paused until
     /// ``MLXMemoryHarness/clearCriticalPressure()`` is called.
     case memoryPressureCritical
+    /// The model requires more RAM than the device physically has.
+    case insufficientPhysicalRAM(requiredGB: Double, machineGB: Double)
     /// The projected active memory would exceed 90 % of the budget
-    /// ceiling (too close for comfort).
-    /// - Parameters:
-    ///   - currentBytes: MLX's current `activeMemory`.
-    ///   - ceilingBytes: The 90 % safety ceiling (`budget × 0.9`).
+    /// ceiling.
     case approachingBudgetCeiling(currentBytes: Int, ceilingBytes: Int)
-    /// macOS system-wide free pages are too low to accommodate the
-    /// requested load. Not sent on iOS (the kernel reclaims too
-    /// aggressively for this heuristic to be useful).
-    /// - Parameters:
-    ///   - requestedBytes: The model's estimated resident size.
-    ///   - availableBytes: The Mach-derived free + inactive page count.
-    case freeMemoryLow(requestedBytes: Int, availableBytes: Int)
+    /// System-wide free memory is too low to accommodate the load.
+    case insufficientAvailableMemory(
+        requiredBytes: Int, availableBytes: Int, modelName: String?
+    )
 
-    /// A human-readable description of the rejection, suitable for
-    /// display in an alert or status banner.
+    /// A human-readable description suitable for display in an alert
+    /// or status banner.
     public var userMessage: String {
         switch self {
         case .wouldExceedMemoryLimit(let requested, let budget, let current):
@@ -149,10 +178,13 @@ public enum MLXLoadRejection: Equatable, Sendable {
             return "MLX memory harness has not been configured."
         case .memoryPressureCritical:
             return "macOS reported low memory recently. New MLX loads are paused until the system recovers."
+        case .insufficientPhysicalRAM(let requiredGB, let machineGB):
+            return "This model requires roughly \(String(format: "%.1f", requiredGB)) GB of RAM, but this machine only has \(String(format: "%.1f", machineGB)) GB."
         case .approachingBudgetCeiling(let current, let ceiling):
             return "MLX is near its memory ceiling (\(format(current)) / \(format(ceiling))). New loads paused; complete or unload current work first."
-        case .freeMemoryLow(let requested, let available):
-            return "System does not have enough free memory to load the model (needs \(format(requested)), only \(format(available)) available). Close other applications and try again."
+        case .insufficientAvailableMemory(let required, let available, let modelName):
+            let label = modelName ?? "model"
+            return "Not enough free system memory to load \(label) (needs \(format(required)), only \(format(available)) available). Close other applications and try again."
         }
     }
 
@@ -164,17 +196,26 @@ public enum MLXLoadRejection: Equatable, Sendable {
     }
 }
 
+// MARK: - Harness
+
 /// A single, serialized safety harness for every MLX GPU memory
 /// operation.
 ///
 /// Mitigates the known kernel-panic class where MLX wired memory
 /// bypasses macOS pressure notifications. Call
-/// ``configure(physicalRAMBytes:)`` once at startup, then gate every
-/// model load through ``canAccept(estimatedAdditionalBytes:)``.
+/// ``configure(physicalRAMBytes:overrides:)`` once at startup, then
+/// gate every model load through ``canAccept(estimatedAdditionalBytes:)``.
 ///
 /// The harness is an `actor` — all memory checks and cache flushes
 /// are serialized, so it's safe to share across the app without
 /// external locking.
+///
+/// ## Testing
+///
+/// The harness accepts ``MLXGPUControlling`` and
+/// ``SystemMemoryReporting`` dependencies through its initializer,
+/// both with production defaults. Pass mock implementations in tests
+/// to verify admission-control logic without a real GPU.
 ///
 /// ## Example
 ///
@@ -190,6 +231,10 @@ public enum MLXLoadRejection: Equatable, Sendable {
 /// // proceed with load...
 /// ```
 public actor MLXMemoryHarness {
+    private let gpu: any MLXGPUControlling
+    private let systemMemory: any SystemMemoryReporting
+    private let systemMemoryHeadroomFactor: Double = 1.2
+
     private var budget: MemoryBudget?
     private var physicalRAMBytes: Int = 0
 
@@ -198,53 +243,79 @@ public actor MLXMemoryHarness {
     /// check fails with ``MLXLoadRejection/memoryPressureCritical``.
     public private(set) var criticalPressureActive: Bool = false
 
+    private var monitoringTask: Task<Void, Never>?
+    private var pollInterval: Duration = .seconds(1_500_000_000) // 1.5 seconds in nanoseconds
     private let safetyThreshold: Double = 0.90
-    private let freeMemoryThreshold: Double = 0.85
 
-    /// Creates an unconfigured harness. Call
-    /// ``configure(physicalRAMBytes:)`` before use.
-    public init() {}
+    // MARK: - Lifecycle
+
+    /// Creates a harness with production GPU and system-memory bindings.
+    ///
+    /// - Parameters:
+    ///   - gpu: A ``MLXGPUControlling`` implementation. Defaults to
+    ///     ``LiveMLXGPU``.
+    ///   - systemMemory: A ``SystemMemoryReporting`` implementation.
+    ///     Defaults to ``LiveSystemMemory``.
+    public init(
+        gpu: any MLXGPUControlling = LiveMLXGPU(),
+        systemMemory: any SystemMemoryReporting = LiveSystemMemory()
+    ) {
+        self.gpu = gpu
+        self.systemMemory = systemMemory
+    }
 
     /// Idempotent setup — safe to call multiple times.
     ///
-    /// Sets `MLX.Memory.memoryLimit`, `MLX.Memory.cacheLimit`, and
-    /// resets `MLX.Memory.peakMemory` to zero.
+    /// Sets the GPU memory limit, cache limit, and resets peak memory
+    /// to zero.
     ///
-    /// - Parameter physicalRAMBytes: Total device RAM in bytes.
-    ///   Use ``DeviceRAM/physical`` or
-    ///   `ProcessInfo.processInfo.physicalMemory`.
-    public func configure(physicalRAMBytes: Int) {
+    /// - Parameters:
+    ///   - physicalRAMBytes: Total device RAM in bytes.
+    ///     Use ``DeviceRAM/physical`` or
+    ///     `ProcessInfo.processInfo.physicalMemory`.
+    ///   - overrides: Optional per-component budget overrides.
+    public func configure(
+        physicalRAMBytes: Int,
+        overrides: MemoryBudget.Overrides = .init()
+    ) {
         self.physicalRAMBytes = physicalRAMBytes
-        let resolved = MemoryBudget.conservativeDefaults(physicalRAMBytes: physicalRAMBytes)
+        let resolved = MemoryBudget.resolve(
+            physicalRAMBytes: physicalRAMBytes,
+            overrides: overrides
+        )
         self.budget = resolved
-        MLX.Memory.memoryLimit = resolved.memoryLimitBytes
-        MLX.Memory.cacheLimit = resolved.cacheLimitBytes
-        MLX.Memory.peakMemory = 0
+        gpu.setMemoryLimit(bytes: resolved.memoryLimitBytes, relaxed: true)
+        gpu.setCacheLimit(bytes: resolved.cacheLimitBytes)
+        gpu.resetPeakMemory()
     }
 
-    /// The current budget, or `nil` if ``configure(physicalRAMBytes:)``
-    /// has not been called.
+    // MARK: - Queries
+
+    /// The current budget, or `nil` if
+    /// ``configure(physicalRAMBytes:overrides:)`` has not been called.
     public func currentBudget() -> MemoryBudget? { budget }
 
     /// A snapshot of MLX's current GPU memory state.
     public func currentSnapshot() -> MLXMemorySnapshot {
-        MLXMemorySnapshot(from: MLX.Memory.snapshot())
+        gpu.snapshot()
     }
+
+    // MARK: - Admission control
 
     /// Decide whether an additional `requested` bytes can be loaded
     /// into MLX without exceeding the configured budget.
     ///
     /// The check runs through several gates in order:
-    /// 1. ``configure(physicalRAMBytes:)`` must have been called.
+    /// 1. ``configure(physicalRAMBytes:overrides:)`` must have been
+    ///    called.
     /// 2. ``criticalPressureActive`` must be `false`.
-    /// 3. On **macOS only**, Mach-derived system free memory must
-    ///    have at least 85 % of the requested bytes available (iOS
-    ///    skips this — the kernel reclaims too aggressively for the
-    ///    heuristic to be useful).
-    /// 4. Projected MLX active memory (`current + requested`) must
-    ///    not exceed the budget's `memoryLimitBytes`.
-    /// 5. Projected active memory must not exceed 90 % of the budget
+    /// 3. Projected MLX active memory must not exceed the budget's
+    ///    `memoryLimitBytes`.
+    /// 4. Projected active memory must not exceed 90 % of the budget
     ///    ceiling.
+    ///
+    /// For system-memory checks, use
+    /// ``canAcceptAgainstSystemMemory(weightBytes:modelName:)``.
     ///
     /// - Parameter requested: Estimated resident bytes the new model
     ///   will consume.
@@ -256,18 +327,7 @@ public actor MLXMemoryHarness {
             return .rejected(reason: .memoryPressureCritical)
         }
 
-        #if !os(iOS)
-        let available = freeSystemMemoryBytes()
-        let headroom = Int(Double(available) * freeMemoryThreshold)
-        if requested > headroom {
-            return .rejected(reason: .freeMemoryLow(
-                requestedBytes: requested,
-                availableBytes: available
-            ))
-        }
-        #endif
-
-        let snap = MLX.Memory.snapshot()
+        let snap = gpu.snapshot()
         let projected = snap.activeMemory + requested
         if projected > budget.memoryLimitBytes {
             return .rejected(reason: .wouldExceedMemoryLimit(
@@ -286,16 +346,72 @@ public actor MLXMemoryHarness {
         return .allowed
     }
 
+    /// Pre-load check against OS-level available memory (macOS only —
+    /// skipped on iOS where the kernel reclaims too aggressively for
+    /// this heuristic to be useful).
+    ///
+    /// - Parameters:
+    ///   - weightBytes: The model's weight size in bytes.
+    ///   - modelName: Optional model name for the rejection message.
+    /// - Returns: ``MLXLoadDecision/allowed`` or
+    ///   ``MLXLoadDecision/rejected(reason:)``.
+    public func canAcceptAgainstSystemMemory(
+        weightBytes: Int,
+        modelName: String? = nil
+    ) -> MLXLoadDecision {
+        #if os(iOS)
+        return .allowed
+        #else
+        let available = systemMemory.availableBytesForProcess()
+        guard available > 0 else { return .allowed }
+
+        let headroom = Int(Double(weightBytes) * systemMemoryHeadroomFactor)
+        if headroom > available {
+            return .rejected(reason: .insufficientAvailableMemory(
+                requiredBytes: headroom,
+                availableBytes: available,
+                modelName: modelName
+            ))
+        }
+        return .allowed
+        #endif
+    }
+
+    /// Check whether `entry`'s known weight size can fit in physical
+    /// RAM. Assumes the harness has been configured.
+    ///
+    /// - Parameter weightSizeBytes: The model's weight size.
+    /// - Returns: ``MLXLoadDecision/allowed`` or
+    ///   ``MLXLoadDecision/rejected(reason:)`` with
+    ///   ``MLXLoadRejection/insufficientPhysicalRAM``.
+    public func canLoad(weightSizeBytes: Int) -> MLXLoadDecision {
+        guard physicalRAMBytes > 0 else {
+            return .rejected(reason: .notConfigured)
+        }
+        if weightSizeBytes > physicalRAMBytes {
+            return .rejected(reason: .insufficientPhysicalRAM(
+                requiredGB: Double(weightSizeBytes) / 1_073_741_824,
+                machineGB: Double(physicalRAMBytes) / 1_073_741_824
+            ))
+        }
+        return .allowed
+    }
+
+    // MARK: - Lifecycle hooks
+
+    /// Call before a model load begins.
+    public func willLoadModel(weightSize: Int) {}
+
     /// Call after a model is unloaded. Clears MLX's internal memory
     /// cache so the freed memory is immediately available.
-    public func didUnload() {
-        MLX.Memory.clearCache()
+    public func didUnloadModel(weightSize: Int) {
+        gpu.clearCache()
     }
 
     /// Respond to a system memory-pressure warning by clearing MLX's
     /// internal cache. Does **not** block future loads.
     public func handlePressureWarning() {
-        MLX.Memory.clearCache()
+        gpu.clearCache()
     }
 
     /// Respond to a system memory-pressure-critical notification by
@@ -303,12 +419,51 @@ public actor MLXMemoryHarness {
     /// state that rejects all future loads until
     /// ``clearCriticalPressure()`` is called.
     public func handlePressureCritical() {
-        MLX.Memory.clearCache()
+        gpu.clearCache()
         criticalPressureActive = true
     }
 
     /// Lift the critical-pressure block and allow loads again.
     public func clearCriticalPressure() {
         criticalPressureActive = false
+    }
+
+    // MARK: - Monitoring
+
+    /// Set the polling interval for the self-monitoring loop.
+    public func setPollInterval(_ interval: Duration) {
+        pollInterval = interval
+    }
+
+    /// Start the self-monitoring loop. Idempotent — no-op if already
+    /// running.
+    public func startMonitoring() {
+        guard monitoringTask == nil else { return }
+        monitoringTask = Task { [weak self] in
+            await self?.monitoringLoop()
+        }
+    }
+
+    /// Stop the self-monitoring loop.
+    public func stopMonitoring() {
+        monitoringTask?.cancel()
+        monitoringTask = nil
+    }
+
+    /// Run a single monitoring iteration. Public so tests can drive
+    /// the harness tick-by-tick without wall-clock waits.
+    public func tickMonitor() {
+        let snap = gpu.snapshot()
+        guard let budget = budget else { return }
+        if snap.activeMemory > budget.memoryLimitBytes {
+            gpu.clearCache()
+        }
+    }
+
+    private func monitoringLoop() async {
+        while !Task.isCancelled {
+            tickMonitor()
+            try? await Task.sleep(for: pollInterval)
+        }
     }
 }

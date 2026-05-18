@@ -4,8 +4,19 @@ Reusable Swift packages for running on-device LLM inference with [MLX](https://g
 
 Two library products in one package:
 
-- **MLXSafety** — Memory safety harness that prevents OOM kills and kernel panics
-- **MLXModelKit** — Model lifecycle management: download, load, unload, inference, catalog
+- **MLXSafety** — Memory safety harness with testable GPU abstraction
+- **MLXModelKit** — Model lifecycle, streaming, embeddings, catalog, auto-load policy
+
+## Features
+
+- **Memory safety** — Actor-based admission control, budget config, pressure handling
+- **GPU abstraction** — ``MLXGPUControlling`` protocol enables unit testing
+- **Streaming** — Token-by-token generation via `AsyncThrowingStream`
+- **Multi-model** — Load LLM + embedding model simultaneously
+- **Embeddings** — In-process embedding via ``MLXEmbeddingCoordinator``
+- **Thinking hints** — Qwen3 `/think` prefix + `<think>` response stripping
+- **Auto-load policy** — Pure-function decision gate for startup model loading
+- **Catalog** — Pool-based variant recommendation, on-disk detection, incomplete-download checks
 
 ## Requirements
 

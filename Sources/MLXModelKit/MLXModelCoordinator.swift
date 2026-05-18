@@ -1,10 +1,8 @@
 import Foundation
+import Hub
 import MLX
 import MLXLLM
 import MLXLMCommon
-import MLXHuggingFace
-import HuggingFace
-import Tokenizers
 import MLXSafety
 
 /// A model that has been loaded into the MLX GPU backend.
@@ -12,25 +10,58 @@ import MLXSafety
 /// Wraps an MLXLMCommon `ModelContainer` with metadata the coordinator
 /// uses for admission checks and user-facing status.
 public struct MLXLoadedModel: Sendable {
-    /// The stable identifier for this model variant (e.g.
-    /// `"my-model-4bit"`). Matches ``ModelVariant/id``.
+    /// The stable identifier for this model variant.
     public let modelID: String
-    /// The HuggingFace repository (e.g. `"org/My-Model-MLX-4bit"`).
-    /// This is the value passed to `ModelConfiguration(id:)`.
+    /// The HuggingFace repository path.
     public let huggingFaceRepo: String
-    /// The loaded model container, ready for inference via
-    /// `ChatSession` or direct MLX calls.
+    /// The loaded model container, ready for inference.
     public let container: ModelContainer
+    /// Approximate weight size in bytes, if known.
+    public let weightSizeBytes: Int?
+
+    /// - Parameters:
+    ///   - modelID: The stable identifier for this model variant.
+    ///   - huggingFaceRepo: The HuggingFace repository path.
+    ///   - container: The loaded ``ModelContainer`` from MLXLMCommon.
+    ///   - weightSizeBytes: Approximate weight size for harness gating.
+    public init(
+        modelID: String,
+        huggingFaceRepo: String,
+        container: ModelContainer,
+        weightSizeBytes: Int? = nil
+    ) {
+        self.modelID = modelID
+        self.huggingFaceRepo = huggingFaceRepo
+        self.container = container
+        self.weightSizeBytes = weightSizeBytes
+    }
 }
 
-/// Owns the in-process ``ModelContainer`` and serializes all
+// MARK: - InferOptions
+
+/// Configuration for a single inference or streaming call.
+public struct InferOptions: Sendable {
+    /// Maximum tokens to generate (default 512).
+    public var maxTokens: Int
+    /// Sampling temperature (default 0.2).
+    public var temperature: Float
+
+    /// - Parameters:
+    ///   - maxTokens: Maximum tokens to generate (default 512).
+    ///   - temperature: Sampling temperature, 0.0–2.0 (default 0.2).
+    public init(maxTokens: Int = 512, temperature: Float = 0.2) {
+        self.maxTokens = maxTokens
+        self.temperature = temperature
+    }
+}
+
+// MARK: - Coordinator
+
+/// Owns in-process ``ModelContainer`` instances and serializes all
 /// load, unload, and inference operations.
 ///
-/// Single-model: loading a new variant unloads the previous one.
-/// Every load is gated by a ``MLXMemoryHarness`` — call
-/// ``load(modelID:huggingFaceRepo:estimatedBytes:force:)`` with
-/// `force: true` to bypass the harness admission check (e.g. after
-/// the user confirms a RAM-warning sheet).
+/// Supports multiple concurrently-loaded models (e.g. an LLM and an
+/// embedding model). Every load is gated by a ``MLXMemoryHarness``.
 ///
 /// ## Example
 ///
@@ -47,35 +78,61 @@ public struct MLXLoadedModel: Sendable {
 ///
 /// let answer = try await coordinator.respond(
 ///     instructions: "You are a helpful assistant.",
-///     to: "Hello!",
-///     maxTokens: 512,
-///     temperature: 0.7
+///     to: "Hello!"
 /// )
 /// ```
 public actor MLXModelCoordinator {
     private let harness: MLXMemoryHarness
-    private var loaded: MLXLoadedModel?
-    private var loadTask: Task<Void, Error>?
+    private var loaded: [String: MLXLoadedModel] = [:]
+    private var loadTasks: [String: Task<Void, Error>] = [:]
 
-    /// `true` while a load is in progress. The UI can use this to
-    /// show a spinner and disable other load buttons.
+    /// `true` while any load is in progress.
     public private(set) var isLoadInFlight: Bool = false
-    /// Download progress fraction (0…1), or `nil` when no load is
-    /// in flight or the phase is not quantifiable.
+    /// Download progress fraction (0…1), or `nil`.
     public private(set) var loadProgressFraction: Double?
-    /// `true` while an inference call is running. The UI can use this
-    /// to show a "thinking…" indicator.
+    /// `true` while an inference call is running.
     public private(set) var isInferenceInFlight: Bool = false
+    /// When the last inference completed.
+    public private(set) var lastInferenceCompletedAt: Date?
+
+    // MARK: - Lifecycle
 
     /// - Parameter harness: A configured ``MLXMemoryHarness``.
     public init(harness: MLXMemoryHarness) {
         self.harness = harness
     }
 
-    /// The identifier of the currently loaded model, or `nil`.
-    public var loadedModelID: String? { loaded?.modelID }
-    /// `true` if a model is currently resident.
-    public func isLoaded() -> Bool { loaded != nil }
+    // MARK: - Queries
+
+    /// The first loaded model ID (convenience for single-model apps).
+    public var loadedModelID: String? { loaded.first?.key }
+
+    /// All currently loaded model IDs.
+    public var loadedModelIDs: Set<String> {
+        Set(loaded.keys)
+    }
+
+    /// IDs of models currently mid-load.
+    public var loadingModelIDs: Set<String> {
+        Set(loadTasks.keys)
+    }
+
+    /// `true` if `modelID` is currently resident.
+    public func isLoaded(modelID: String) -> Bool {
+        loaded[modelID] != nil
+    }
+
+    /// `true` if *any* model is currently resident.
+    public func isLoaded() -> Bool {
+        !loaded.isEmpty
+    }
+
+    /// All currently loaded models.
+    public func loadedModels() -> [MLXLoadedModel] {
+        Array(loaded.values)
+    }
+
+    // MARK: - Load
 
     /// Download (if needed) and load a model variant from HuggingFace.
     ///
@@ -83,17 +140,19 @@ public actor MLXModelCoordinator {
     ///   - modelID: Stable identifier matching ``ModelVariant/id``.
     ///   - huggingFaceRepo: HuggingFace repository path.
     ///   - estimatedBytes: Approximate resident bytes after load.
-    ///     Passed through to ``MLXMemoryHarness/canAccept(estimatedAdditionalBytes:)``.
     ///   - force: If `true`, skip the harness admission check.
-    /// - Throws: ``MLXTranslatorError/harnessRejection`` if the
-    ///   harness denies the load and `force` is `false`.
-    /// - Throws: ``MLXTranslatorError/modelLoadFailed`` if the
-    ///   HuggingFace download or MLX load fails.
+    ///   - weightSizeBytes: Known weight size for physical-RAM gate.
+    ///   - downloadBase: Optional custom download directory. When
+    ///     `nil`, uses the default HuggingFace hub cache.
+    /// - Throws: ``MLXTranslatorError`` on harness rejection or
+    ///   download failure.
     public func load(
         modelID: String,
         huggingFaceRepo: String,
         estimatedBytes: Int,
-        force: Bool = false
+        force: Bool = false,
+        weightSizeBytes: Int? = nil,
+        downloadBase: URL? = nil
     ) async throws {
         if !force {
             let admission = await harness.canAccept(estimatedAdditionalBytes: estimatedBytes)
@@ -102,8 +161,33 @@ public actor MLXModelCoordinator {
             }
         }
 
+        // Physical-RAM gate
+        if let wsb = weightSizeBytes {
+            let decision = await harness.canLoad(weightSizeBytes: wsb)
+            if case .rejected(let reason) = decision {
+                throw MLXTranslatorError.harnessRejection(reason: reason)
+            }
+        }
+
+        // System-memory gate
+        let sysDecision = await harness.canAcceptAgainstSystemMemory(
+            weightBytes: estimatedBytes,
+            modelName: modelID
+        )
+        if case .rejected(let reason) = sysDecision {
+            throw MLXTranslatorError.harnessRejection(reason: reason)
+        }
+
+        // Re-load semantics: if the same modelID is already loaded or
+        // loading, skip.
+        if loaded[modelID] != nil || loadTasks[modelID] != nil {
+            return
+        }
+
         isLoadInFlight = true
         defer { isLoadInFlight = false }
+
+        await harness.willLoadModel(weightSize: estimatedBytes)
 
         let configuration = ModelConfiguration(id: huggingFaceRepo)
 
@@ -116,7 +200,9 @@ public actor MLXModelCoordinator {
 
         let container: ModelContainer
         do {
-            container = try await #huggingFaceLoadModelContainer(
+            let hub = HubApi(downloadBase: downloadBase)
+            container = try await loadModelContainer(
+                hub: hub,
                 configuration: configuration,
                 progressHandler: { progress in
                     continuation.yield(progress.fractionCompleted)
@@ -129,19 +215,17 @@ public actor MLXModelCoordinator {
             continuation.finish()
             await progressTask.value
             loadProgressFraction = nil
-            await harness.didUnload()
+            await harness.didUnloadModel(weightSize: estimatedBytes)
             throw MLXTranslatorError.modelLoadFailed(
                 modelID: modelID, reason: String(describing: error)
             )
         }
 
-        if loaded != nil {
-            await harness.didUnload()
-        }
-        loaded = MLXLoadedModel(
+        loaded[modelID] = MLXLoadedModel(
             modelID: modelID,
             huggingFaceRepo: huggingFaceRepo,
-            container: container
+            container: container,
+            weightSizeBytes: weightSizeBytes
         )
     }
 
@@ -149,53 +233,85 @@ public actor MLXModelCoordinator {
         loadProgressFraction = fraction
     }
 
-    /// Unload the current model and clear MLX's memory cache.
-    ///
-    /// Safe to call when nothing is loaded — no-op.
+    // MARK: - Unload
+
+    /// Unload all models and clear MLX's memory cache.
     public func unload() async {
-        loaded = nil
-        await harness.didUnload()
+        for (_, model) in loaded {
+            await harness.didUnloadModel(weightSize: model.weightSizeBytes ?? 0)
+        }
+        loaded.removeAll()
     }
 
-    /// Cancel an in-flight load task, if any. No-op otherwise.
-    public func cancelLoad() {
-        loadTask?.cancel()
-        loadTask = nil
+    /// Unload a specific model by ID. No-op if not loaded.
+    public func unload(modelID: String) async {
+        if let model = loaded[modelID] {
+            await harness.didUnloadModel(weightSize: model.weightSizeBytes ?? 0)
+            loaded[modelID] = nil
+        }
     }
 
-    /// Run a one-shot text generation against the loaded model.
+    // MARK: - Load task management
+
+    /// Register an external load task so
+    /// ``loadingModelIDs`` stays accurate.
+    public func registerLoadTask(
+        _ task: Task<Void, Error>,
+        for modelID: String
+    ) {
+        loadTasks[modelID] = task
+    }
+
+    /// Clear a completed load task.
+    public func clearLoadTask(for modelID: String) {
+        loadTasks[modelID] = nil
+    }
+
+    /// Cancel an in-flight load by model ID.
+    public func cancelLoad(modelID: String) {
+        loadTasks[modelID]?.cancel()
+        loadTasks[modelID] = nil
+    }
+
+    // MARK: - Blocking inference
+
+    /// Run a one-shot text generation against a loaded model.
     ///
-    /// Uses `ChatSession` from MLXLMCommon, which automatically
-    /// applies the model's chat template (ChatML for EuroLLM, etc.).
+    /// Uses `ChatSession` which automatically applies the model's chat
+    /// template (ChatML for EuroLLM, etc.).
     ///
     /// - Parameters:
-    ///   - instructions: Optional system prompt. When non-`nil`,
-    ///     `ChatSession` prepends it as a `.system` message.
-    ///   - userMessage: The user's input, wrapped in a `.user` message.
+    ///   - modelID: The model to use. Defaults to the first loaded
+    ///     model (convenience for single-model apps).
+    ///   - instructions: Optional system prompt.
+    ///   - userMessage: The user's input.
     ///   - maxTokens: Generation budget (default 512).
     ///   - temperature: Sampling temperature (default 0.2).
     /// - Returns: The model's plain-text response.
-    /// - Throws: ``MLXTranslatorError/noModelLoaded`` if no model is
-    ///   resident. ``MLXTranslatorError/harnessRejection`` if the
-    ///   harness admission check fails.
+    /// - Throws: ``MLXTranslatorError/noModelLoaded`` if the model
+    ///   isn't loaded.
     public func respond(
         instructions: String?,
         to userMessage: String,
+        modelID: String? = nil,
         maxTokens: Int = 512,
         temperature: Float = 0.2
     ) async throws -> String {
-        guard let model = loaded else {
+        let id = modelID ?? loaded.first?.key
+        guard let id, let model = loaded[id] else {
             throw MLXTranslatorError.noModelLoaded
         }
 
         let admission = await harness.canAccept(estimatedAdditionalBytes: 0)
-
         if case .rejected(let reason) = admission {
             throw MLXTranslatorError.harnessRejection(reason: reason)
         }
 
         isInferenceInFlight = true
-        defer { isInferenceInFlight = false }
+        defer {
+            isInferenceInFlight = false
+            lastInferenceCompletedAt = Date()
+        }
 
         let session = ChatSession(
             model.container,
@@ -208,45 +324,65 @@ public actor MLXModelCoordinator {
 
         return try await session.respond(to: userMessage)
     }
-}
 
-/// Errors thrown by ``MLXModelCoordinator`` during load and inference.
-public enum MLXTranslatorError: Error {
-    /// ``MLXModelCoordinator/respond(instructions:to:maxTokens:temperature:)``
-    /// was called with no model loaded.
-    case noModelLoaded
-    /// The memory harness rejected the load request.
-    /// - Parameter reason: The specific rejection reason, whose
-    ///   ``MLXLoadRejection/userMessage`` can be shown to the user.
-    case harnessRejection(reason: MLXLoadRejection)
-    /// The HuggingFace download or MLX load failed.
+    // MARK: - Streaming inference
+
+    /// Stream a text generation token-by-token.
+    ///
     /// - Parameters:
-    ///   - modelID: The variant identifier that was being loaded.
-    ///   - reason: The underlying error, stringified.
-    case modelLoadFailed(modelID: String, reason: String)
-    /// The model's response could not be parsed into the expected
-    /// JSON structure. Common with small instruction-tuned models
-    /// that echo the prompt template verbatim.
-    /// - Parameter raw: The raw response text (truncated to 200 chars
-    ///   in ``localizedDescription``).
-    case responseParseFailed(raw: String)
-    /// MLX's Metal backend is unavailable on the iOS Simulator —
-    /// the device-init path reads a `NULL` property and crashes.
-    /// Real devices are not affected.
-    case simulatorUnsupported
-
-    public var localizedDescription: String {
-        switch self {
-        case .noModelLoaded:
-            return "No model is currently loaded."
-        case .harnessRejection(let reason):
-            return reason.userMessage
-        case .modelLoadFailed(let id, let reason):
-            return "Loading '\(id)' failed: \(reason)"
-        case .responseParseFailed(let raw):
-            return "Could not parse model response. Raw: \(raw.prefix(200))"
-        case .simulatorUnsupported:
-            return "MLX inference is not supported in the iOS Simulator. The Metal backend's device init reads a property that is NULL on the simulator and crashes the process. Install on a real iPhone or iPad to download and run models."
+    ///   - modelID: The model to use. Defaults to the first loaded
+    ///     model.
+    ///   - instructions: Optional system prompt.
+    ///   - userMessage: The user's input.
+    ///   - options: Generation parameters.
+    /// - Returns: An `AsyncThrowingStream` that yields tokens.
+    public func streamResponse(
+        instructions: String?,
+        to userMessage: String,
+        modelID: String? = nil,
+        options: InferOptions = InferOptions()
+    ) async throws -> AsyncThrowingStream<String, Error> {
+        let id = modelID ?? loaded.first?.key
+        guard let id, let model = loaded[id] else {
+            throw MLXTranslatorError.noModelLoaded
         }
+
+        let admission = await harness.canAccept(estimatedAdditionalBytes: 0)
+        if case .rejected(let reason) = admission {
+            throw MLXTranslatorError.harnessRejection(reason: reason)
+        }
+
+        isInferenceInFlight = true
+
+        let session = ChatSession(
+            model.container,
+            instructions: instructions,
+            generateParameters: GenerateParameters(
+                maxTokens: options.maxTokens,
+                temperature: options.temperature
+            )
+        )
+
+        return AsyncThrowingStream { continuation in
+            Task {
+                do {
+                    for try await token in session.streamResponse(to: userMessage) {
+                        continuation.yield(token)
+                    }
+                    continuation.finish()
+                    await markStreamCompleted()
+                } catch {
+                    continuation.finish(throwing: error)
+                    await markStreamCompleted()
+                }
+            }
+        }
+    }
+
+    /// Lifecycle hook called when a stream terminates (success or
+    /// failure). Resets ``isInferenceInFlight``.
+    public func markStreamCompleted() {
+        isInferenceInFlight = false
+        lastInferenceCompletedAt = Date()
     }
 }

@@ -6,7 +6,7 @@ Add MLXToolbox to your project and run your first inference.
 
 ```swift
 // Package.swift
-.package(url: "https://github.com/your-org/MLXToolbox.git", branch: "main")
+.package(url: "https://github.com/nyteshade/MLXToolbox.git", branch: "main")
 ```
 
 Then add both products to your target:
@@ -80,10 +80,20 @@ let answer = try await coordinator.respond(
 print(answer)
 ```
 
-## Handle memory warnings
+## Stream tokens
 
-Check the harness admission before each load. If rejected, show
-the user-facing message and offer a `force` path:
+```swift
+let stream = try await coordinator.streamResponse(
+    instructions: nil,
+    to: "Tell me a story.",
+    options: InferOptions(maxTokens: 512, temperature: 0.7)
+)
+for try await token in stream {
+    print(token, terminator: "")
+}
+```
+
+## Handle memory warnings
 
 ```swift
 let decision = await harness.canAccept(

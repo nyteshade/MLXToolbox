@@ -15,19 +15,11 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/ml-explore/mlx-swift.git",
-            from: "0.31.3"
+from: "0.29.1"
         ),
         .package(
-            url: "https://github.com/ml-explore/mlx-swift-lm.git",
-            branch: "main"
-        ),
-        .package(
-            url: "https://github.com/huggingface/swift-huggingface.git",
-            from: "0.9.0"
-        ),
-        .package(
-            url: "https://github.com/huggingface/swift-transformers.git",
-            from: "1.3.0"
+            url: "https://github.com/ml-explore/mlx-swift-examples.git",
+            from: "2.29.1"
         ),
     ],
     targets: [
@@ -42,11 +34,9 @@ let package = Package(
             dependencies: [
                 .target(name: "MLXSafety"),
                 .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXLLM", package: "mlx-swift-lm"),
-                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-                .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
-                .product(name: "HuggingFace", package: "swift-huggingface"),
-                .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "MLXLLM", package: "mlx-swift-examples"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-examples"),
+                .product(name: "MLXEmbedders", package: "mlx-swift-examples"),
             ]
         ),
     ]
